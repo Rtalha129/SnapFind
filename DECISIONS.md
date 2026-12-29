@@ -39,3 +39,19 @@ Slice 2 ships `HashEmbedder` — a strictly offline, zero-dependency signed feat
 ### D-009: Contiguous Flat Vector Slab and Reusable Benchmark Hook
 **Status:** Accepted (Slice 2)
 `store.MemoryStore` stores embeddings in a single row-major `[]float32` slab separate from `ChunkRecord` metadata and exposes zero-copy `SearchView`, paired with a `search.BenchmarkHook` and `testing.B` suite targeting 50,000 synthetic chunks. Separating vectors from pointer-bearing structs lowers GC scan overhead and improves sequential cache locality during brute-force cosine scans (and gives a clean apples-to-apples baseline for HNSW in Slice 3), at the cost of copying vectors on `O(1)` swap-remove deletes.
+
+### D-010: Okapi BM25+ Lexical Index (Pure Go)
+**Status:** Accepted (Slice 3)
+We implemented a concurrency-safe inverted index using Okapi BM25+ (`k1=1.2`, `b=0.75`) with non-negative IDF `log(1 + (N - df + 0.5) / (df + 0.5))` and deduplicated query terms. Pure-Go maps keep the codebase dependency-free and support clean incremental upserts/deletes, trading slightly higher RAM than compressed posting lists (e.g., varint/roaring bitmaps) for clarity and fast exact keyword matching on local corpora.
+
+### D-011: Pure-Go HNSW Index with Typed Heaps and Generation-Stamped Visited Sets
+**Status:** Accepted (Slice 3)
+We implemented Malkov & Yashunin's HNSW (`M=16`, `efConstruction=100`, `efSearch=64`, Algorithm 4 heuristic pruning, tombstone deletes) over a flat L2-normalized `[]float32` slab behind the shared `search.Searcher` interface, replacing `container/heap` boxing with typed binary heaps and using a pooled generation-stamped `visitedSet` to cut allocations and more than halve build time (`2m25s` → `1m3s`). On 50,000 clustered 384-D vectors (`Apple M5 Pro`, `top-10`, noise scaled by `1/√dim`), HNSW cuts query latency from `p50=14.29ms / p99=16.63ms` to `p50=230µs / p99=263µs` (**62.1× speedup**) at **`Recall@10 = 0.987`**, while trading build time (`798 chunks/sec` single-threaded) and RAM (`350 MiB` live heap with both stores resident vs. `86 MiB` brute-force only; unclustered uniform 384-D noise drops to `Recall@10 = 0.219` at `efSearch=64` due to distance concentration).
+
+### D-012: Reciprocal Rank Fusion (RRF) for Hybrid Search
+**Status:** Accepted (Slice 3)
+`search.Hybrid` combines BM25 lexical hits and vector hits (HNSW or BruteForce) via Reciprocal Rank Fusion (`k=60`, default equal weights `1.0`), exposing per-signal ranks and raw scores in `HybridResult`. RRF avoids fragile score calibration between unbounded BM25 scores and bounded cosine similarities, at the cost of ignoring exact score margins when one retriever has a dominant match.
+
+### D-013: GitHub Actions CI Matrix (`ubuntu-latest` & `macos-latest`)
+**Status:** Accepted (Slice 3)
+`.github/workflows/ci.yml` runs `go vet ./...`, `go test -race -count=1 ./...`, and `go build ./cmd/snapfind` on both `ubuntu-latest` and `macos-latest` pinned to `go-version-file: go.mod`. Testing both OSes catches macOS-specific filesystem/symlink assumptions early while keeping `go.mod` minimum version compatibility honest.

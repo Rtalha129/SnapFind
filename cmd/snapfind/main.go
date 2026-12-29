@@ -38,8 +38,9 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	maxFileSize := fs.Int64("max-file-size", crawler.DefaultMaxFileSize, "maximum file size in bytes to read")
 	dim := fs.Int("dim", embedder.DefaultHashDim, "embedding vector dimensionality")
 	query := fs.String("query", "", "optional natural-language query to run against indexed chunks")
+	mode := fs.String("mode", "hybrid", "search mode when -query is set: brute, hnsw, or hybrid")
 	topK := fs.Int("top-k", 5, "number of search results to display when -query is set")
-	runBench := fs.Bool("bench", false, "run synthetic brute-force cosine similarity benchmark")
+	runBench := fs.Bool("bench", false, "run synthetic brute-force vs HNSW benchmark comparison")
 	benchChunks := fs.Int("bench-chunks", search.DefaultBenchChunks, "number of synthetic chunks for -bench")
 	benchQueries := fs.Int("bench-queries", search.DefaultBenchQueries, "number of synthetic queries for -bench")
 
@@ -55,16 +56,20 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 			TopK:      *topK,
 			Seed:      42,
 		}
-		_, err := search.RunBruteForceBenchmark(ctx, cfg, func(r search.BenchReport) {
+		bfRep, hnswRep, err := search.RunComparisonBenchmark(ctx, cfg, search.DefaultHNSWConfig(*dim), func(r search.BenchReport) {
 			fmt.Fprintf(out, "Benchmark: %s\n", r.Name)
-			fmt.Fprintf(out, "Dataset:   %d chunks x %d dims (%d queries, top-%d)\n", r.NumChunks, r.Dim, r.Queries, r.TopK)
-			fmt.Fprintf(out, "Indexing:  %s (%.0f chunks/sec)\n", r.IndexDuration.Round(time.Millisecond), r.IndexChunksPerSec)
+			fmt.Fprintf(out, "Dataset:   %d chunks x %d dims (%d queries, top-%d, recall@%d=%.3f)\n",
+				r.NumChunks, r.Dim, r.Queries, r.TopK, r.TopK, r.RecallAtK)
+			if r.IndexDuration > 0 {
+				fmt.Fprintf(out, "Indexing:  %s (%.0f chunks/sec)\n", r.IndexDuration.Round(time.Millisecond), r.IndexChunksPerSec)
+			}
 			fmt.Fprintf(out, "Latency:   p50=%s  p95=%s  p99=%s\n", r.P50Latency, r.P95Latency, r.P99Latency)
-			fmt.Fprintf(out, "Memory:    heap_alloc=%.2f MiB  alloc_delta=%.2f MiB\n",
-				float64(r.HeapAllocBytes)/(1024*1024),
-				float64(r.AllocDeltaBytes)/(1024*1024),
-			)
+			fmt.Fprintf(out, "Memory:    heap_alloc=%.2f MiB\n", float64(r.HeapAllocBytes)/(1024*1024))
 		})
+		if err == nil && hnswRep.P50Latency > 0 {
+			fmt.Fprintf(out, "Speedup:   %.1fx p50 latency (HNSW vs BruteForce)\n",
+				float64(bfRep.P50Latency)/float64(hnswRep.P50Latency))
+		}
 		return err
 	}
 
@@ -79,11 +84,20 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	crawlOpts := crawler.DefaultOptions()
 	crawlOpts.MaxFileSize = *maxFileSize
 
+	searchMode := strings.ToLower(strings.TrimSpace(*mode))
+	switch searchMode {
+	case "brute", "hnsw", "hybrid":
+	default:
+		return fmt.Errorf("invalid -mode %q (want brute, hnsw, or hybrid)", *mode)
+	}
+
 	needSearch := strings.TrimSpace(*query) != ""
 	var (
-		emb embedder.Embedder
-		st  *store.MemoryStore
-		err error
+		emb  embedder.Embedder
+		st   *store.MemoryStore
+		hnsw *search.HNSW
+		bm25 *search.BM25
+		err  error
 	)
 	if needSearch {
 		emb, err = embedder.NewHashEmbedder(*dim)
@@ -93,6 +107,15 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		st, err = store.NewMemoryStore(emb.Dim())
 		if err != nil {
 			return err
+		}
+		if searchMode == "hnsw" || searchMode == "hybrid" {
+			hnsw, err = search.NewHNSW(search.DefaultHNSWConfig(emb.Dim()))
+			if err != nil {
+				return err
+			}
+		}
+		if searchMode == "hybrid" {
+			bm25 = search.NewBM25(search.DefaultBM25Config())
 		}
 	}
 
@@ -130,8 +153,17 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 				if embErr != nil {
 					return embErr
 				}
-				if _, upErr := st.Upsert(c, vec, emb.Name()); upErr != nil {
+				id, upErr := st.Upsert(c, vec, emb.Name())
+				if upErr != nil {
 					return upErr
+				}
+				if hnsw != nil {
+					if hErr := hnsw.Upsert(id, c, emb.Name(), vec); hErr != nil {
+						return hErr
+					}
+				}
+				if bm25 != nil {
+					bm25.Upsert(id, c, emb.Name())
 				}
 			}
 		}
@@ -161,14 +193,37 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 
 	if needSearch {
 		searchStart := time.Now()
-		results, err := search.SearchText(ctx, emb, search.NewBruteForce(st), *query, *topK)
-		if err != nil {
-			return err
-		}
-		fmt.Fprintf(out, "Query: %q (embedder=%s, %d hits, %s)\n", *query, emb.Name(), len(results), time.Since(searchStart))
-		for i, r := range results {
-			snippet := formatSnippet(r.Chunk.Text, 120)
-			fmt.Fprintf(out, "%d. [%.4f] %s [%d:%d] %q\n", i+1, r.Score, r.Chunk.FilePath, r.Chunk.StartByte, r.Chunk.EndByte, snippet)
+		switch searchMode {
+		case "brute":
+			results, err := search.SearchText(ctx, emb, search.NewBruteForce(st), *query, *topK)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(out, "Query: %q (mode=brute, embedder=%s, %d hits, %s)\n", *query, emb.Name(), len(results), time.Since(searchStart))
+			for i, r := range results {
+				fmt.Fprintf(out, "%d. [%.4f] %s [%d:%d] %q\n", i+1, r.Score, r.Chunk.FilePath, r.Chunk.StartByte, r.Chunk.EndByte, formatSnippet(r.Chunk.Text, 120))
+			}
+		case "hnsw":
+			results, err := search.SearchText(ctx, emb, hnsw, *query, *topK)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(out, "Query: %q (mode=hnsw, embedder=%s, %d hits, %s)\n", *query, emb.Name(), len(results), time.Since(searchStart))
+			for i, r := range results {
+				fmt.Fprintf(out, "%d. [%.4f] %s [%d:%d] %q\n", i+1, r.Score, r.Chunk.FilePath, r.Chunk.StartByte, r.Chunk.EndByte, formatSnippet(r.Chunk.Text, 120))
+			}
+		case "hybrid":
+			hyb := search.NewHybrid(emb, hnsw, bm25, search.DefaultHybridConfig())
+			results, err := hyb.Search(ctx, *query, *topK)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(out, "Query: %q (mode=hybrid, embedder=%s, %d hits, %s)\n", *query, emb.Name(), len(results), time.Since(searchStart))
+			for i, r := range results {
+				fmt.Fprintf(out, "%d. [rrf=%.4f vec=#%d:%.3f bm25=#%d:%.2f] %s [%d:%d] %q\n",
+					i+1, r.Score, r.VectorRank, r.VectorScore, r.LexicalRank, r.LexicalScore,
+					r.Chunk.FilePath, r.Chunk.StartByte, r.Chunk.EndByte, formatSnippet(r.Chunk.Text, 120))
+			}
 		}
 	}
 

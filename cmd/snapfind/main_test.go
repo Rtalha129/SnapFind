@@ -72,8 +72,10 @@ func TestRunBenchmarkFlag(t *testing.T) {
 	out := buf.String()
 	for _, want := range []string{
 		"Benchmark: brute-force-cosine",
+		"Benchmark: hnsw-cosine",
 		"100 chunks x 32 dims",
 		"Latency:   p50=",
+		"Speedup:",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("expected output to contain %q, got:\n%s", want, out)
@@ -86,5 +88,8 @@ func TestRunInvalidChunkFlags(t *testing.T) {
 	err := run(context.Background(), []string{"-chunk-size", "100", "-overlap", "100"}, &buf)
 	if err == nil {
 		t.Fatalf("expected error when overlap >= chunk-size")
+	}
+	if err := run(context.Background(), []string{"-mode", "unknown"}, &buf); err == nil {
+		t.Fatalf("expected error for invalid -mode")
 	}
 }
