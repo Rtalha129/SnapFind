@@ -7,12 +7,14 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/Rtalha129/SnapFind/internal/chunker"
 	"github.com/Rtalha129/SnapFind/internal/crawler"
+	"github.com/Rtalha129/SnapFind/internal/daemon"
 	"github.com/Rtalha129/SnapFind/internal/embedder"
 	"github.com/Rtalha129/SnapFind/internal/search"
 	"github.com/Rtalha129/SnapFind/internal/store"
@@ -40,6 +42,13 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	query := fs.String("query", "", "optional natural-language query to run against indexed chunks")
 	mode := fs.String("mode", "hybrid", "search mode when -query is set: brute, hnsw, or hybrid")
 	topK := fs.Int("top-k", 5, "number of search results to display when -query is set")
+	allowPDF := fs.Bool("pdf", false, "include .pdf files using best-effort offline text extraction")
+	historyCSV := fs.String("history", "", "optional comma-separated shell history files to index")
+	serve := fs.Bool("serve", false, "run background indexing daemon with local IPC")
+	socketPath := fs.String("socket", "", "Unix domain socket path for -serve (default ~/.snapfind/snapfind.sock)")
+	httpAddr := fs.String("http", "", "optional loopback HTTP address (127.0.0.1:PORT) instead of Unix socket")
+	indexPath := fs.String("index-path", "", "binary snapshot path for -serve (default ~/.snapfind/index.bin)")
+	watchInterval := fs.Duration("watch-interval", daemon.DefaultWatchInterval, "incremental watcher poll interval for -serve")
 	runBench := fs.Bool("bench", false, "run synthetic brute-force vs HNSW benchmark comparison")
 	benchChunks := fs.Int("bench-chunks", search.DefaultBenchChunks, "number of synthetic chunks for -bench")
 	benchQueries := fs.Int("bench-queries", search.DefaultBenchQueries, "number of synthetic queries for -bench")
@@ -81,7 +90,55 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		return err
 	}
 
+	var historyFiles []string
+	if strings.TrimSpace(*historyCSV) != "" {
+		for _, part := range strings.Split(*historyCSV, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				historyFiles = append(historyFiles, p)
+			}
+		}
+	}
+
+	if *serve {
+		sock := strings.TrimSpace(*socketPath)
+		idx := strings.TrimSpace(*indexPath)
+		if sock == "" && strings.TrimSpace(*httpAddr) == "" {
+			if home, err := os.UserHomeDir(); err == nil {
+				sock = filepath.Join(home, ".snapfind", "snapfind.sock")
+			}
+		}
+		if idx == "" {
+			if home, err := os.UserHomeDir(); err == nil {
+				idx = filepath.Join(home, ".snapfind", "index.bin")
+			}
+		}
+		d, err := daemon.New(daemon.Config{
+			RootDir:       *dir,
+			IndexPath:     idx,
+			SocketPath:    sock,
+			HTTPAddr:      strings.TrimSpace(*httpAddr),
+			AllowPDF:      *allowPDF,
+			HistoryFiles:  historyFiles,
+			WatchInterval: *watchInterval,
+			ChunkConfig:   chunkCfg,
+			EmbedDim:      *dim,
+			MaxFileSize:   *maxFileSize,
+		})
+		if err != nil {
+			return err
+		}
+		if sock != "" {
+			fmt.Fprintf(out, "SnapFind daemon listening on unix:%s (root=%s, index=%s)\n", sock, *dir, idx)
+		} else {
+			fmt.Fprintf(out, "SnapFind daemon listening on http://%s (root=%s, index=%s)\n", *httpAddr, *dir, idx)
+		}
+		return d.Serve(ctx)
+	}
+
 	crawlOpts := crawler.DefaultOptions()
+	if *allowPDF {
+		crawlOpts = crawler.DefaultOptionsWithPDF()
+	}
 	crawlOpts.MaxFileSize = *maxFileSize
 
 	searchMode := strings.ToLower(strings.TrimSpace(*mode))
@@ -134,7 +191,14 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 			readErrors++
 			return nil
 		}
-		if crawler.IsBinary(data) {
+		if strings.ToLower(filepath.Ext(entry.Path)) == ".pdf" {
+			extracted, pdfErr := chunker.ExtractPDFText(data)
+			if pdfErr != nil {
+				readErrors++
+				return nil
+			}
+			data = extracted
+		} else if crawler.IsBinary(data) {
 			binarySkipped++
 			return nil
 		}

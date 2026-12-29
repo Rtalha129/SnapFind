@@ -25,8 +25,9 @@ type Options struct {
 	AllowedExtensions map[string]struct{}
 	IgnoredDirs       map[string]struct{}
 	IgnoreHidden      bool
-	MaxFileSize       int64
-	BinarySniffBytes  int
+	MaxFileSize               int64
+	BinarySniffBytes          int
+	SkipBinarySniffExtensions map[string]struct{}
 }
 
 // DefaultOptions returns conservative Slice 1 crawl defaults for markdown and plain text files.
@@ -48,6 +49,17 @@ func DefaultOptions() Options {
 		MaxFileSize:      DefaultMaxFileSize,
 		BinarySniffBytes: DefaultBinarySniffBytes,
 	}
+}
+
+// DefaultOptionsWithPDF extends DefaultOptions to also discover .pdf files,
+// deferring format validation to the PDF extractor instead of generic text sniffing.
+func DefaultOptionsWithPDF() Options {
+	opts := DefaultOptions()
+	opts.AllowedExtensions[".pdf"] = struct{}{}
+	opts.SkipBinarySniffExtensions = map[string]struct{}{
+		".pdf": {},
+	}
+	return opts
 }
 
 // FileEntry describes a single eligible file discovered during crawling.
@@ -162,14 +174,16 @@ func Walk(ctx context.Context, root string, opts Options, fn WalkFunc) (Stats, e
 			return nil
 		}
 
-		binary, sniffErr := IsBinaryFile(path, opts.BinarySniffBytes)
-		if sniffErr != nil {
-			stats.FilesErrored++
-			return nil
-		}
-		if binary {
-			stats.FilesSkippedBinary++
-			return nil
+		if _, skipSniff := opts.SkipBinarySniffExtensions[ext]; !skipSniff {
+			binary, sniffErr := IsBinaryFile(path, opts.BinarySniffBytes)
+			if sniffErr != nil {
+				stats.FilesErrored++
+				return nil
+			}
+			if binary {
+				stats.FilesSkippedBinary++
+				return nil
+			}
 		}
 
 		stats.FilesMatched++
