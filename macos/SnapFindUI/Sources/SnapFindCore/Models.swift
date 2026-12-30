@@ -20,21 +20,35 @@ public struct HealthResponse: Codable, Equatable, Sendable {
     public let status: String
     public let documents: Int
     public let chunks: Int
+    public let roots: [String]?
     public let embedder: String
     public let uptimeMS: Int64
+
+    public var displayRoots: String {
+        guard let roots, !roots.isEmpty else { return "" }
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return roots.map { path in
+            if path.hasPrefix(home) {
+                return "~" + path.dropFirst(home.count)
+            }
+            return path
+        }.joined(separator: ", ")
+    }
 
     enum CodingKeys: String, CodingKey {
         case status
         case documents
         case chunks
+        case roots
         case embedder
         case uptimeMS = "uptime_ms"
     }
 
-    public init(status: String, documents: Int, chunks: Int, embedder: String, uptimeMS: Int64) {
+    public init(status: String, documents: Int, chunks: Int, roots: [String]? = nil, embedder: String, uptimeMS: Int64) {
         self.status = status
         self.documents = documents
         self.chunks = chunks
+        self.roots = roots
         self.embedder = embedder
         self.uptimeMS = uptimeMS
     }
@@ -55,6 +69,23 @@ public struct SearchHit: Codable, Equatable, Identifiable, Sendable {
 
     public var fileName: String {
         URL(fileURLWithPath: filePath).lastPathComponent
+    }
+
+    public var fileExtension: String {
+        URL(fileURLWithPath: filePath).pathExtension.lowercased()
+    }
+
+    public var iconName: String {
+        if fileName.contains("history") {
+            return "terminal"
+        }
+        switch fileExtension {
+        case "pdf": return "doc.richtext"
+        case "docx": return "doc.text.fill"
+        case "md": return "doc.plaintext"
+        case "txt": return "doc.text"
+        default: return "doc"
+        }
     }
 
     public var parentDirectory: String {

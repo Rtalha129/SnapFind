@@ -62,6 +62,14 @@ func DefaultOptionsWithPDF() Options {
 	return opts
 }
 
+// DefaultOptionsWithDocs extends DefaultOptions to discover .md, .txt, .pdf, and .docx files.
+func DefaultOptionsWithDocs() Options {
+	opts := DefaultOptionsWithPDF()
+	opts.AllowedExtensions[".docx"] = struct{}{}
+	opts.SkipBinarySniffExtensions[".docx"] = struct{}{}
+	return opts
+}
+
 // FileEntry describes a single eligible file discovered during crawling.
 type FileEntry struct {
 	Path    string

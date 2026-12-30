@@ -14,8 +14,27 @@ struct MenuBarView: View {
             Divider()
             footerBar
         }
-        .padding(12)
-        .frame(width: 440)
+        .padding(14)
+        .frame(width: 480)
+        .onKeyPress(.downArrow) {
+            viewModel.moveSelection(by: 1)
+            return .handled
+        }
+        .onKeyPress(.upArrow) {
+            viewModel.moveSelection(by: -1)
+            return .handled
+        }
+        .onKeyPress(.return) {
+            viewModel.openSelectedHit()
+            return .handled
+        }
+        .onKeyPress(.escape) {
+            if !viewModel.query.isEmpty {
+                viewModel.clearQuery()
+                return .handled
+            }
+            return .ignored
+        }
         .task {
             isSearchFocused = true
             await viewModel.refreshHealth()
@@ -25,17 +44,26 @@ struct MenuBarView: View {
     private var headerBar: some View {
         HStack(spacing: 8) {
             Circle()
-                .fill(viewModel.health != nil ? Color.green : Color.red)
+                .fill(statusColor)
                 .frame(width: 8, height: 8)
 
-            if let health = viewModel.health {
-                Text("\(health.documents) docs · \(health.chunks) chunks")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else {
-                Text("Daemon offline")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 1) {
+                if let health = viewModel.health {
+                    Text(health.documents == 0 ? "0 files indexed" : "\(health.documents) docs · \(health.chunks) passages")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.primary)
+                    if !health.displayRoots.isEmpty {
+                        Text(health.displayRoots)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                } else {
+                    Text("Engine offline")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
             }
 
             Spacer()
@@ -60,17 +88,23 @@ struct MenuBarView: View {
                 }
             }
             .buttonStyle(.borderless)
-            .help("Reindex local files")
+            .help("Scan folders for new or updated files")
             .disabled(viewModel.isReindexing)
         }
+    }
+
+    private var statusColor: Color {
+        guard let health = viewModel.health else { return .red }
+        return health.documents > 0 ? .green : .orange
     }
 
     private var searchField: some View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
                 .foregroundStyle(.secondary)
+                .font(.system(size: 14, weight: .medium))
 
-            TextField("Search local files offline…", text: $viewModel.query)
+            TextField("Search inside your PDFs, Word docs, and notes…", text: $viewModel.query)
                 .textFieldStyle(.plain)
                 .font(.system(size: 14))
                 .focused($isSearchFocused)
@@ -81,6 +115,7 @@ struct MenuBarView: View {
             } else if !viewModel.query.isEmpty {
                 Button {
                     viewModel.clearQuery()
+                    isSearchFocused = true
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(.secondary)
@@ -88,13 +123,13 @@ struct MenuBarView: View {
                 .buttonStyle(.borderless)
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 11)
+        .padding(.vertical, 9)
         .background(Color(nsColor: .controlBackgroundColor))
-        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
         .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .stroke(Color.primary.opacity(0.12), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(isSearchFocused ? Color.accentColor.opacity(0.6) : Color.primary.opacity(0.12), lineWidth: 1.2)
         )
     }
 
@@ -102,47 +137,102 @@ struct MenuBarView: View {
     private var contentArea: some View {
         if let err = viewModel.errorMessage, viewModel.health == nil {
             offlineState(message: err)
+        } else if let health = viewModel.health, health.documents == 0 {
+            emptyIndexState(roots: health.displayRoots)
         } else if let err = viewModel.errorMessage {
             Text(err)
                 .font(.caption)
                 .foregroundStyle(.red)
                 .padding(.vertical, 8)
         } else if viewModel.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Type a natural-language or keyword query.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                Text("Socket: \(viewModel.client.socketPath)")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-            .padding(.vertical, 12)
+            idleState
         } else if viewModel.hits.isEmpty && !viewModel.isSearching {
-            Text("No local matches found.")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .padding(.vertical, 12)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("No matches found for \"\(viewModel.query)\"")
+                    .font(.callout.weight(.medium))
+                Text("Try fewer words or switch to Exact / Hybrid mode.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.vertical, 14)
         } else {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 6) {
-                    ForEach(viewModel.hits) { hit in
-                        hitRow(hit)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 5) {
+                        ForEach(Array(viewModel.hits.enumerated()), id: \.element.id) { idx, hit in
+                            hitRow(hit, isSelected: viewModel.selectedIndex == idx, isHovered: viewModel.hoveredHitID == hit.id)
+                                .id(idx)
+                                .onHover { hovering in
+                                    viewModel.hoveredHitID = hovering ? hit.id : (viewModel.hoveredHitID == hit.id ? nil : viewModel.hoveredHitID)
+                                    if hovering {
+                                        viewModel.selectedIndex = idx
+                                    }
+                                }
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+                .frame(maxHeight: 340)
+                .onChange(of: viewModel.selectedIndex) { _, newIdx in
+                    if let newIdx {
+                        withAnimation(.easeOut(duration: 0.1)) {
+                            proxy.scrollTo(newIdx, anchor: .center)
+                        }
                     }
                 }
             }
-            .frame(maxHeight: 300)
         }
     }
 
-    private func offlineState(message: String) -> some View {
+    private var idleState: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(message)
+            Text("Type what you remember — SnapFind searches inside your files offline.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+
+            HStack(spacing: 12) {
+                Label("↑↓ navigate", systemImage: "arrow.up.arrow.down")
+                Label("Return open", systemImage: "return")
+                Label("Esc clear", systemImage: "escape")
+            }
+            .font(.caption2)
+            .foregroundStyle(.tertiary)
+        }
+        .padding(.vertical, 12)
+    }
+
+    private func emptyIndexState(roots: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Nothing indexed yet", systemImage: "folder.badge.questionmark")
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(.orange)
+            Text("Checked \(roots.isEmpty ? "the configured folder" : roots) for .md, .txt, .pdf, and .docx files. Make sure the folder isn't empty and macOS allows Terminal access under Privacy & Security → Files and Folders.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             HStack {
-                Text("go run ./cmd/snapfind -serve -dir ~/Documents -pdf")
+                Button("Copy ~/Downloads command") {
+                    viewModel.copyDaemonCommand()
+                }
+                .controlSize(.small)
+
+                Button("Rescan") {
+                    Task { await viewModel.triggerReindex() }
+                }
+                .controlSize(.small)
+            }
+        }
+        .padding(10)
+        .background(Color.orange.opacity(0.08))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func offlineState(message: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            HStack(spacing: 6) {
+                Text("go run ./cmd/snapfind -serve -dir ~/Documents,~/Downloads -pdf")
                     .font(.system(size: 10, design: .monospaced))
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -164,8 +254,14 @@ struct MenuBarView: View {
         .padding(.vertical, 6)
     }
 
-    private func hitRow(_ hit: SearchHit) -> some View {
-        HStack(alignment: .top, spacing: 8) {
+    private func hitRow(_ hit: SearchHit, isSelected: Bool, isHovered: Bool) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: hit.iconName)
+                .font(.system(size: 16))
+                .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                .frame(width: 20, height: 22)
+                .padding(.top, 2)
+
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Text(hit.fileName)
@@ -174,27 +270,24 @@ struct MenuBarView: View {
 
                     Spacer()
 
-                    if let vRank = hit.vectorRank {
-                        badge("vec #\(vRank)")
+                    if hit.lexicalRank != nil {
+                        badge("keyword", tint: .blue)
                     }
-                    if let lRank = hit.lexicalRank {
-                        badge("bm25 #\(lRank)")
+                    if hit.vectorRank != nil {
+                        badge("meaning", tint: .purple)
                     }
-                    Text(String(format: "%.3f", hit.score))
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.secondary)
                 }
 
-                Text("\(hit.parentDirectory)  [\(hit.startByte):\(hit.endByte)]")
+                Text(hit.snippet)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+
+                Text(hit.parentDirectory)
                     .font(.system(size: 10))
                     .foregroundStyle(.tertiary)
                     .lineLimit(1)
                     .truncationMode(.middle)
-
-                Text(hit.snippet)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
             }
 
             Button {
@@ -206,29 +299,44 @@ struct MenuBarView: View {
             .buttonStyle(.borderless)
             .help("Reveal in Finder")
         }
-        .padding(8)
-        .background(Color(nsColor: .controlBackgroundColor).opacity(0.65))
+        .padding(9)
+        .background(rowBackground(isSelected: isSelected, isHovered: isHovered))
         .clipShape(RoundedRectangle(cornerRadius: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(isSelected ? Color.accentColor.opacity(0.45) : Color.clear, lineWidth: 1)
+        )
         .contentShape(Rectangle())
         .onTapGesture {
             viewModel.openFile(hit)
         }
+        .help("\(hit.filePath) [bytes \(hit.startByte):\(hit.endByte)] score=\(String(format: "%.4f", hit.score))")
     }
 
-    private func badge(_ text: String) -> some View {
+    private func rowBackground(isSelected: Bool, isHovered: Bool) -> Color {
+        if isSelected {
+            return Color.accentColor.opacity(0.14)
+        }
+        if isHovered {
+            return Color(nsColor: .controlBackgroundColor).opacity(0.9)
+        }
+        return Color(nsColor: .controlBackgroundColor).opacity(0.55)
+    }
+
+    private func badge(_ text: String, tint: Color) -> some View {
         Text(text)
-            .font(.system(size: 9, weight: .medium, design: .monospaced))
-            .padding(.horizontal, 4)
-            .padding(.vertical, 1)
-            .background(Color.accentColor.opacity(0.14))
-            .foregroundStyle(Color.accentColor)
-            .clipShape(RoundedRectangle(cornerRadius: 4))
+            .font(.system(size: 9, weight: .medium))
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1.5)
+            .background(tint.opacity(0.14))
+            .foregroundStyle(tint)
+            .clipShape(Capsule())
     }
 
     private var footerBar: some View {
         HStack {
             if let ms = viewModel.lastElapsedMS {
-                Text(String(format: "%.2f ms", ms))
+                Text(String(format: "Found in %.2f ms", ms))
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(.secondary)
             } else if let status = viewModel.statusMessage {
@@ -236,7 +344,7 @@ struct MenuBarView: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             } else {
-                Text("100% offline · Unix socket")
+                Label("Private · stays on your Mac", systemImage: "lock.fill")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
             }

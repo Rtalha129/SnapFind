@@ -11,6 +11,8 @@ final class SearchViewModel: ObservableObject {
         didSet { scheduleSearch(immediate: true) }
     }
     @Published private(set) var hits: [SearchHit] = []
+    @Published var selectedIndex: Int?
+    @Published var hoveredHitID: String?
     @Published private(set) var health: HealthResponse?
     @Published private(set) var lastElapsedMS: Double?
     @Published private(set) var isSearching: Bool = false
@@ -68,15 +70,32 @@ final class SearchViewModel: ObservableObject {
     }
 
     func copyDaemonCommand() {
-        let cmd = "go run ./cmd/snapfind -serve -dir ~/Documents -pdf"
+        let cmd = "go run ./cmd/snapfind -serve -dir ~/Documents,~/Downloads -pdf"
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(cmd, forType: .string)
         statusMessage = "Copied start command"
     }
 
+    func moveSelection(by delta: Int) {
+        guard !hits.isEmpty else {
+            selectedIndex = nil
+            return
+        }
+        let current = selectedIndex ?? (delta > 0 ? -1 : 0)
+        let next = max(0, min(hits.count - 1, current + delta))
+        selectedIndex = next
+    }
+
+    func openSelectedHit() {
+        guard !hits.isEmpty else { return }
+        let idx = min(max(selectedIndex ?? 0, 0), hits.count - 1)
+        openFile(hits[idx])
+    }
+
     func clearQuery() {
         query = ""
         hits = []
+        selectedIndex = nil
         lastElapsedMS = nil
         errorMessage = nil
     }
@@ -86,6 +105,7 @@ final class SearchViewModel: ObservableObject {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             hits = []
+            selectedIndex = nil
             lastElapsedMS = nil
             isSearching = false
             return
@@ -108,6 +128,7 @@ final class SearchViewModel: ObservableObject {
             let response = try await client.search(query: text, mode: mode, topK: 8)
             guard !Task.isCancelled else { return }
             hits = response.hits
+            selectedIndex = response.hits.isEmpty ? nil : 0
             lastElapsedMS = response.elapsedMS
             errorMessage = nil
             if health == nil {

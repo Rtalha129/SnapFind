@@ -38,11 +38,12 @@ import Testing
 }
 
 @Test func decodeDaemonJSONPayloads() throws {
-    let healthJSON = Data(#"{"status":"ok","documents":3,"chunks":42,"embedder":"hash-bow-v1-384","uptime_ms":1250}"#.utf8)
+    let healthJSON = Data(#"{"status":"ok","documents":3,"chunks":42,"roots":["/Users/test/Downloads"],"embedder":"hash-bow-v1-384","uptime_ms":1250}"#.utf8)
     let health = try JSONDecoder().decode(HealthResponse.self, from: healthJSON)
     #expect(health.status == "ok")
     #expect(health.documents == 3)
     #expect(health.chunks == 42)
+    #expect(health.roots == ["/Users/test/Downloads"])
     #expect(health.uptimeMS == 1250)
 
     let searchJSON = Data(

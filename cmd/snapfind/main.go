@@ -34,7 +34,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("snapfind", flag.ContinueOnError)
 	fs.SetOutput(out)
 
-	dir := fs.String("dir", ".", "target directory to crawl and index")
+	dir := fs.String("dir", ".", "target directory (or comma-separated directories) to crawl and index")
 	chunkSize := fs.Int("chunk-size", chunker.DefaultChunkSize, "target chunk window size in bytes")
 	overlap := fs.Int("overlap", chunker.DefaultOverlap, "overlap between consecutive chunks in bytes")
 	maxFileSize := fs.Int64("max-file-size", crawler.DefaultMaxFileSize, "maximum file size in bytes to read")
@@ -42,7 +42,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	query := fs.String("query", "", "optional natural-language query to run against indexed chunks")
 	mode := fs.String("mode", "hybrid", "search mode when -query is set: brute, hnsw, or hybrid")
 	topK := fs.Int("top-k", 5, "number of search results to display when -query is set")
-	allowPDF := fs.Bool("pdf", false, "include .pdf files using best-effort offline text extraction")
+	allowPDF := fs.Bool("pdf", false, "include .pdf and .docx files using offline text extraction")
 	historyCSV := fs.String("history", "", "optional comma-separated shell history files to index")
 	serve := fs.Bool("serve", false, "run background indexing daemon with local IPC")
 	socketPath := fs.String("socket", "", "Unix domain socket path for -serve (default ~/.snapfind/snapfind.sock)")
@@ -100,6 +100,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	}
 
 	if *serve {
+		roots := splitPaths(*dir)
 		sock := strings.TrimSpace(*socketPath)
 		idx := strings.TrimSpace(*indexPath)
 		if sock == "" && strings.TrimSpace(*httpAddr) == "" {
@@ -113,7 +114,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 			}
 		}
 		d, err := daemon.New(daemon.Config{
-			RootDir:       *dir,
+			RootDirs:      roots,
 			IndexPath:     idx,
 			SocketPath:    sock,
 			HTTPAddr:      strings.TrimSpace(*httpAddr),
@@ -128,16 +129,16 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 			return err
 		}
 		if sock != "" {
-			fmt.Fprintf(out, "SnapFind daemon listening on unix:%s (root=%s, index=%s)\n", sock, *dir, idx)
+			fmt.Fprintf(out, "SnapFind daemon listening on unix:%s (roots=%s, index=%s)\n", sock, strings.Join(roots, ", "), idx)
 		} else {
-			fmt.Fprintf(out, "SnapFind daemon listening on http://%s (root=%s, index=%s)\n", *httpAddr, *dir, idx)
+			fmt.Fprintf(out, "SnapFind daemon listening on http://%s (roots=%s, index=%s)\n", *httpAddr, strings.Join(roots, ", "), idx)
 		}
 		return d.Serve(ctx)
 	}
 
 	crawlOpts := crawler.DefaultOptions()
 	if *allowPDF {
-		crawlOpts = crawler.DefaultOptionsWithPDF()
+		crawlOpts = crawler.DefaultOptionsWithDocs()
 	}
 	crawlOpts.MaxFileSize = *maxFileSize
 
@@ -191,16 +192,26 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 			readErrors++
 			return nil
 		}
-		if strings.ToLower(filepath.Ext(entry.Path)) == ".pdf" {
+		switch strings.ToLower(filepath.Ext(entry.Path)) {
+		case ".pdf":
 			extracted, pdfErr := chunker.ExtractPDFText(data)
 			if pdfErr != nil {
 				readErrors++
 				return nil
 			}
 			data = extracted
-		} else if crawler.IsBinary(data) {
-			binarySkipped++
-			return nil
+		case ".docx":
+			extracted, docxErr := chunker.ExtractDOCXText(data)
+			if docxErr != nil {
+				readErrors++
+				return nil
+			}
+			data = extracted
+		default:
+			if crawler.IsBinary(data) {
+				binarySkipped++
+				return nil
+			}
 		}
 
 		chunks, chunkErr := chunker.ChunkBytes(entry.Path, entry.ModTime, data, chunkCfg)
@@ -292,6 +303,24 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	}
 
 	return nil
+}
+
+func splitPaths(csv string) []string {
+	home, _ := os.UserHomeDir()
+	var out []string
+	for _, part := range strings.Split(csv, ",") {
+		p := strings.TrimSpace(part)
+		if p == "" {
+			continue
+		}
+		if home != "" && strings.HasPrefix(p, "~/") {
+			p = filepath.Join(home, p[2:])
+		} else if home != "" && p == "~" {
+			p = home
+		}
+		out = append(out, p)
+	}
+	return out
 }
 
 func formatSnippet(text string, maxRunes int) string {

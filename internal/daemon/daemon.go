@@ -31,11 +31,12 @@ var ErrNonLoopbackAddr = errors.New("daemon: HTTP address must bind exclusively 
 
 // Config configures the local SnapFind indexing daemon and IPC transport.
 type Config struct {
-	RootDir       string
+	RootDir       string   // single-root shorthand (used if RootDirs is empty)
+	RootDirs      []string // optional multiple root directories to index/watch
 	IndexPath     string
 	SocketPath    string
 	HTTPAddr      string // optional loopback-only fallback (e.g. 127.0.0.1:7777)
-	AllowPDF      bool
+	AllowPDF      bool   // enables .pdf and .docx document extraction
 	HistoryFiles  []string
 	WatchInterval time.Duration
 	ChunkConfig   chunker.Config
@@ -61,11 +62,12 @@ type ReindexStats struct {
 
 // HealthResponse is returned by GET /v1/health.
 type HealthResponse struct {
-	Status    string `json:"status"`
-	Documents int    `json:"documents"`
-	Chunks    int    `json:"chunks"`
-	Embedder  string `json:"embedder"`
-	UptimeMS  int64  `json:"uptime_ms"`
+	Status    string   `json:"status"`
+	Documents int      `json:"documents"`
+	Chunks    int      `json:"chunks"`
+	Roots     []string `json:"roots,omitempty"`
+	Embedder  string   `json:"embedder"`
+	UptimeMS  int64    `json:"uptime_ms"`
 }
 
 // SearchHitJSON is the wire format returned by GET /v1/search.
@@ -93,23 +95,25 @@ type SearchResponse struct {
 // and strictly local IPC serving for CLI and SwiftUI clients.
 type Daemon struct {
 	cfg       Config
+	roots     []string
 	crawlOpts crawler.Options
 	emb       embedder.Embedder
 	startedAt time.Time
 
-	mu     sync.RWMutex
-	store  *store.MemoryStore
-	hnsw   *search.HNSW
-	bm25   *search.BM25
-	files  map[string]fileState
-	watch  *crawler.PollWatcher
-	hisSet map[string]struct{}
+	mu       sync.RWMutex
+	store    *store.MemoryStore
+	hnsw     *search.HNSW
+	bm25     *search.BM25
+	files    map[string]fileState
+	watchers []*crawler.PollWatcher
+	hisSet   map[string]struct{}
 }
 
 // New constructs a Daemon, loading any existing valid binary snapshot at cfg.IndexPath.
 func New(cfg Config) (*Daemon, error) {
-	if strings.TrimSpace(cfg.RootDir) == "" {
-		return nil, errors.New("daemon: RootDir is required")
+	roots := normalizeRoots(cfg.RootDir, cfg.RootDirs)
+	if len(roots) == 0 {
+		return nil, errors.New("daemon: RootDir or RootDirs is required")
 	}
 	if cfg.SocketPath == "" && cfg.HTTPAddr == "" {
 		return nil, errors.New("daemon: either SocketPath or loopback HTTPAddr is required")
@@ -137,7 +141,7 @@ func New(cfg Config) (*Daemon, error) {
 
 	crawlOpts := crawler.DefaultOptions()
 	if cfg.AllowPDF {
-		crawlOpts = crawler.DefaultOptionsWithPDF()
+		crawlOpts = crawler.DefaultOptionsWithDocs()
 	}
 	crawlOpts.MaxFileSize = cfg.MaxFileSize
 
@@ -192,8 +196,14 @@ func New(cfg Config) (*Daemon, error) {
 		}
 	}
 
+	watchers := make([]*crawler.PollWatcher, 0, len(roots))
+	for _, root := range roots {
+		watchers = append(watchers, crawler.NewPollWatcher(root, crawlOpts, cfg.WatchInterval))
+	}
+
 	return &Daemon{
 		cfg:       cfg,
+		roots:     roots,
 		crawlOpts: crawlOpts,
 		emb:       emb,
 		startedAt: time.Now(),
@@ -201,17 +211,24 @@ func New(cfg Config) (*Daemon, error) {
 		hnsw:      hnsw,
 		bm25:      bm25,
 		files:     files,
-		watch:     crawler.NewPollWatcher(cfg.RootDir, crawlOpts, cfg.WatchInterval),
+		watchers:  watchers,
 		hisSet:    hisSet,
 	}, nil
 }
 
-// Reindex performs an incremental reconciliation pass over RootDir and explicit HistoryFiles,
+// Reindex performs an incremental reconciliation pass over all configured roots and HistoryFiles,
 // removing vanished files/directories and saving the binary snapshot when state changes.
 func (d *Daemon) Reindex(ctx context.Context) (ReindexStats, error) {
-	entries, _, err := crawler.Crawl(ctx, d.cfg.RootDir, d.crawlOpts)
-	if err != nil {
-		return ReindexStats{}, err
+	var entries []crawler.FileEntry
+	for _, root := range d.roots {
+		rootEntries, _, err := crawler.Crawl(ctx, root, d.crawlOpts)
+		if err != nil {
+			if len(d.roots) == 1 {
+				return ReindexStats{}, err
+			}
+			continue
+		}
+		entries = append(entries, rootEntries...)
 	}
 
 	// Include explicitly opted-in shell history files (outside default hidden-file ignore rules).
@@ -369,8 +386,11 @@ func (d *Daemon) extractContent(path string, data []byte) ([]byte, error) {
 	if _, isHist := d.hisSet[clean]; isHist {
 		return chunker.ExtractShellHistory(data), nil
 	}
-	if strings.ToLower(filepath.Ext(clean)) == ".pdf" {
+	switch strings.ToLower(filepath.Ext(clean)) {
+	case ".pdf":
 		return chunker.ExtractPDFText(data)
+	case ".docx":
+		return chunker.ExtractDOCXText(data)
 	}
 	if crawler.IsBinary(data) {
 		return nil, nil
@@ -413,6 +433,7 @@ func (d *Daemon) handleHealth(w http.ResponseWriter, r *http.Request) {
 		Status:    "ok",
 		Documents: docs,
 		Chunks:    chunks,
+		Roots:     d.roots,
 		Embedder:  d.emb.Name(),
 		UptimeMS:  time.Since(d.startedAt).Milliseconds(),
 	})
@@ -503,7 +524,9 @@ func (d *Daemon) Serve(ctx context.Context) error {
 	if _, err := d.Reindex(ctx); err != nil {
 		return err
 	}
-	_, _, _ = d.watch.ScanOnce(ctx)
+	for _, w := range d.watchers {
+		_, _, _ = w.ScanOnce(ctx)
+	}
 
 	ln, cleanupSocket, err := d.listen()
 	if err != nil {
@@ -516,41 +539,43 @@ func (d *Daemon) Serve(ctx context.Context) error {
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
-	watchCh, err := d.watch.Watch(ctx)
-	if err != nil {
-		_ = ln.Close()
-		return err
-	}
-
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for batch := range watchCh {
-			changed := false
-			for _, ev := range batch {
-				if ctx.Err() != nil {
-					return
-				}
-				switch ev.Op {
-				case crawler.OpCreate, crawler.OpModify:
-					if op, err := d.indexEntry(ctx, ev.Entry); err == nil && op != 0 {
-						changed = true
-					}
-				case crawler.OpRemove:
-					d.mu.Lock()
-					if _, exists := d.files[ev.Entry.Path]; exists {
-						d.removeFileLocked(ev.Entry.Path)
-						changed = true
-					}
-					d.mu.Unlock()
-				}
-			}
-			if changed && d.cfg.IndexPath != "" {
-				_ = d.store.SaveBinary(d.cfg.IndexPath)
-			}
+	for _, w := range d.watchers {
+		watchCh, err := w.Watch(ctx)
+		if err != nil {
+			_ = ln.Close()
+			wg.Wait()
+			return err
 		}
-	}()
+		wg.Add(1)
+		go func(ch <-chan []crawler.Event) {
+			defer wg.Done()
+			for batch := range ch {
+				changed := false
+				for _, ev := range batch {
+					if ctx.Err() != nil {
+						return
+					}
+					switch ev.Op {
+					case crawler.OpCreate, crawler.OpModify:
+						if op, err := d.indexEntry(ctx, ev.Entry); err == nil && op != 0 {
+							changed = true
+						}
+					case crawler.OpRemove:
+						d.mu.Lock()
+						if _, exists := d.files[ev.Entry.Path]; exists {
+							d.removeFileLocked(ev.Entry.Path)
+							changed = true
+						}
+						d.mu.Unlock()
+					}
+				}
+				if changed && d.cfg.IndexPath != "" {
+					_ = d.store.SaveBinary(d.cfg.IndexPath)
+				}
+			}
+		}(watchCh)
+	}
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -659,6 +684,30 @@ func formatSnippet(text string, maxRunes int) string {
 		return collapsed
 	}
 	return string(runes[:maxRunes]) + "..."
+}
+
+func normalizeRoots(single string, many []string) []string {
+	var raw []string
+	if len(many) > 0 {
+		raw = many
+	} else if strings.TrimSpace(single) != "" {
+		raw = []string{single}
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, r := range raw {
+		trimmed := strings.TrimSpace(r)
+		if trimmed == "" {
+			continue
+		}
+		clean := filepath.Clean(trimmed)
+		if _, dup := seen[clean]; dup {
+			continue
+		}
+		seen[clean] = struct{}{}
+		out = append(out, clean)
+	}
+	return out
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
