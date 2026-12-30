@@ -1,0 +1,10 @@
+# Swift Package Manager build artifacts
+macos/SnapFindUI/.build/
+macos/SnapFindUI/.swiftpm/
+
+# Local SnapFind binaries and runtime state
+/snapfind
+.snapfind/
+
+# macOS Finder metadata
+.DS_Store

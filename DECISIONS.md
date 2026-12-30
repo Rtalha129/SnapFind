@@ -63,3 +63,7 @@ Slice 4 ships a pure-Go `PollWatcher` (`filepath.WalkDir` + size/`ModTime` finge
 ### D-015: Pure-Go Bounded PDF and Shell History Extractors
 **Status:** Accepted (Slice 4)
 `internal/chunker` extracts zsh extended (including multiline backslash-continued) and bash shell history plus best-effort uncompressed/`FlateDecode` PDF text (`Tj`, `TJ`, `'`, `"`, literal escapes, hex strings) using only the standard library, capping zlib decompression at 16 MiB per stream to prevent zip bombs. This keeps the pipeline offline and dependency-free while safely skipping encrypted or image-only PDFs, trading full PDF layout/font-encoding fidelity for small footprint and zero CGO.
+
+### D-016: SwiftPM Menu-Bar Client with Direct POSIX `AF_UNIX` HTTP IPC
+**Status:** Accepted (Slice 5)
+We packaged the macOS menu-bar search UI as a zero-dependency Swift Package (`macos/SnapFindUI`) split into `SnapFindCore` (DTOs + direct `Darwin` `AF_UNIX` HTTP/1.0 client) and `SnapFindUI` (`MenuBarExtra` `.window` popover), instead of a heavy `.xcodeproj` or `URLSession` `URLProtocol` workaround. This builds and tests directly with Command Line Tools (`swift build` / `swift test`), avoids external hosts and third-party packages, and keeps socket framing deterministic (with chunked-encoding fallback for safety).

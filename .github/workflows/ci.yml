@@ -31,3 +31,9 @@ jobs:
 
       - name: Build CLI
         run: go build ./cmd/snapfind
+
+      - name: Build and test SwiftUI package (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          swift build --package-path macos/SnapFindUI
+          swift test --package-path macos/SnapFindUI
